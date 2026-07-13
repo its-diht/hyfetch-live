@@ -1,0 +1,103 @@
+name: release
+
+# Builds portable binaries for Linux (static musl), macOS, and Windows, then
+# attaches them to a GitHub Release. Triggers when you push a tag like v1.0.0.
+# You can also run it manually (Actions tab -> release -> Run workflow) to test
+# the build without publishing a release.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+# Pinned to the exact upstream hyfetch commit the patch was written against, so
+# `git apply` always succeeds. Bump this (and re-test the patch) to follow
+# upstream.
+env:
+  HYFETCH_REF: 202af90451b19be42e4817033579764162b19eb7
+
+jobs:
+  build:
+    name: build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-musl,  os: ubuntu-latest,  cross: true }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-latest,  cross: true }
+          - { target: x86_64-apple-darwin,        os: macos-latest,   cross: false }
+          - { target: aarch64-apple-darwin,       os: macos-latest,   cross: false }
+          - { target: x86_64-pc-windows-msvc,     os: windows-latest, cross: false }
+    steps:
+      - name: Checkout this repo (the patch + CI)
+        uses: actions/checkout@v4
+
+      - name: Fetch pinned upstream hyfetch
+        shell: bash
+        run: |
+          git init upstream
+          cd upstream
+          git remote add origin https://github.com/hykilpikonna/hyfetch
+          git fetch --depth 1 origin "$HYFETCH_REF"
+          git checkout FETCH_HEAD
+
+      - name: Apply live patch
+        shell: bash
+        run: cd upstream && git apply ../hyfetch-live-rust.patch
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install cross
+        if: matrix.cross
+        shell: bash
+        run: cargo install cross --locked
+
+      - name: Build
+        shell: bash
+        working-directory: upstream
+        run: |
+          if [ "${{ matrix.cross }}" = "true" ]; then
+            cross build --release -p hyfetch --target ${{ matrix.target }}
+          else
+            cargo build --release -p hyfetch --target ${{ matrix.target }}
+          fi
+
+      - name: Package binary
+        shell: bash
+        run: |
+          ext=""
+          [ "${{ matrix.target }}" = "x86_64-pc-windows-msvc" ] && ext=".exe"
+          src="upstream/target/${{ matrix.target }}/release/hyfetch$ext"
+          dst="hyfetch-live-${{ matrix.target }}$ext"
+          cp "$src" "$dst"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hyfetch-live-${{ matrix.target }}
+          path: hyfetch-live-${{ matrix.target }}*
+          if-no-files-found: error
+
+  release:
+    name: publish release
+    needs: build
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/')
+    permissions:
+      contents: write
+    steps:
+      - name: Download all binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create / attach release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

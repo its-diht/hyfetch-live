@@ -1,0 +1,184 @@
+diff --git a/crates/hyfetch/src/bin/hyfetch.rs b/crates/hyfetch/src/bin/hyfetch.rs
+index c8921c9..cb3731c 100644
+--- a/crates/hyfetch/src/bin/hyfetch.rs
++++ b/crates/hyfetch/src/bin/hyfetch.rs
+@@ -248,7 +248,12 @@ fn main() -> Result<()> {
+     let asc = asc
+         .to_recolored(&color_align, &color_profile, color_mode, theme)
+         .context("failed to recolor ascii")?;
+-    neofetch_util::run(asc, backend, args, palette)?;
++    if options.live {
++        neofetch_util::run_live(asc, backend, args, options.live_interval)
++            .context("failed to run live view")?;
++    } else {
++        neofetch_util::run(asc, backend, args, palette)?;
++    }
+ 
+     if options.ask_exit {
+         input(Some("Press enter to exit...")).context("failed to read input")?;
+diff --git a/crates/hyfetch/src/cli_options.rs b/crates/hyfetch/src/cli_options.rs
+index 572d630..6a004d9 100644
+--- a/crates/hyfetch/src/cli_options.rs
++++ b/crates/hyfetch/src/cli_options.rs
+@@ -26,6 +26,8 @@ pub struct Options {
+     pub lightness: Option<Lightness>,
+     pub june: bool,
+     pub debug: bool,
++    pub live: bool,
++    pub live_interval: f32,
+     pub distro: Option<String>,
+     pub ascii_file: Option<PathBuf>,
+     pub print_font_logo: bool,
+@@ -125,6 +127,13 @@ BACKEND={{{backends}}}",
+         .optional();
+     let june = long("june").help("Show pride month easter egg").switch();
+     let debug = long("debug").help("Debug mode").switch();
++    let live = long("live")
++        .help("Refresh the output in place until interrupted (q/Esc/Ctrl+C to quit)")
++        .switch();
++    let live_interval = long("live-interval")
++        .help("Seconds between refreshes in --live mode (default 2)")
++        .argument::<f32>("SECONDS")
++        .fallback(2.0);
+     let distro = long("distro")
+         .help("Test for a specific distro")
+         .argument("DISTRO")
+@@ -180,6 +189,8 @@ BACKEND={{{backends}}}",
+         lightness,
+         june,
+         debug,
++        live,
++        live_interval,
+         distro,
+         ascii_file,
+         print_font_logo,
+@@ -212,6 +223,8 @@ BACKEND={{{backends}}}",
+         lightness,
+         june,
+         debug,
++        live,
++        live_interval,
+         distro,
+         ascii_file,
+         print_font_logo,
+diff --git a/crates/hyfetch/src/neofetch_util.rs b/crates/hyfetch/src/neofetch_util.rs
+index 09ba7b0..2b756d9 100644
+--- a/crates/hyfetch/src/neofetch_util.rs
++++ b/crates/hyfetch/src/neofetch_util.rs
+@@ -569,6 +569,116 @@ pub fn fastfetch_path() -> Result<PathBuf> {
+     which("fastfetch").context("fastfetch command not found")
+ }
+ 
++/// Runs fastfetch and captures its output as a string, forcing color output on
++/// (since stdout is piped) so the frame can be redrawn in place by [`run_live`].
++fn run_fastfetch_captured(asc: String, args: Option<&Vec<String>>) -> Result<String> {
++    // Write ascii art to temp file
++    let asc_file_path = {
++        let mut temp_file = tempfile::Builder::new()
++            .suffix("ascii.txt")
++            .tempfile()
++            .context("failed to create temp file for ascii art")?;
++        temp_file
++            .write_all(asc.as_bytes())
++            .context("failed to write ascii art to temp file")?;
++        temp_file.into_temp_path()
++    };
++
++    let args = {
++        let mut v: Vec<Cow<OsStr>> = vec![
++            OsStr::new("--file-raw").into(),
++            OsStr::new(&asc_file_path).into(),
++            // Keep colors even though we capture stdout through a pipe.
++            OsStr::new("--pipe").into(),
++            OsStr::new("false").into(),
++        ];
++        if let Some(args) = args {
++            v.extend(args.iter().map(|arg| OsStr::new(arg).into()));
++        }
++        v
++    };
++    let mut command = make_fastfetch_command(&args[..])?;
++
++    let output = command
++        .output()
++        .context("failed to execute fastfetch command as child process")?;
++    process_command_status(&output.status).context("fastfetch command exited with error")?;
++
++    String::from_utf8(output.stdout)
++        .context("failed to process fastfetch output as it contains invalid UTF-8")
++}
++
++/// Renders the fetch output and then re-runs the backend in place on a fixed
++/// interval, so live values (uptime, memory, battery, ...) update without
++/// clearing the screen or scrolling. The gradient ascii is recolored once by
++/// the caller and stays static. Only the fastfetch backend is supported.
++/// Press q, Esc, or Ctrl+C to quit.
++pub fn run_live(
++    asc: RecoloredAsciiArt,
++    backend: Backend,
++    args: Option<&Vec<String>>,
++    interval: f32,
++) -> Result<()> {
++    use std::io::stdout;
++    use std::time::Duration;
++
++    use crossterm::cursor::{Hide, MoveTo, Show};
++    use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
++    use crossterm::style::Print;
++    use crossterm::terminal::{
++        disable_raw_mode, enable_raw_mode, Clear, ClearType, EnterAlternateScreen,
++        LeaveAlternateScreen,
++    };
++    use crossterm::{execute, queue};
++
++    if !matches!(backend, Backend::Fastfetch) {
++        return Err(anyhow::anyhow!(
++            "live mode only supports the fastfetch backend (try: --backend fastfetch)"
++        ));
++    }
++
++    let asc = asc.lines.join("\n");
++    let interval = Duration::from_secs_f32(if interval > 0.0 { interval } else { 2.0 });
++
++    let mut out = stdout();
++    enable_raw_mode().context("failed to enable raw mode for live view")?;
++    execute!(out, EnterAlternateScreen, Hide).context("failed to enter live view")?;
++
++    // Immediately-invoked closure so the terminal is always restored afterwards,
++    // even if a frame fails.
++    let result = (|| -> Result<()> {
++        loop {
++            let frame =
++                run_fastfetch_captured(asc.clone(), args).context("failed to render live frame")?;
++
++            for (i, line) in frame.lines().enumerate() {
++                let row = u16::try_from(i).unwrap_or(u16::MAX);
++                queue!(out, MoveTo(0, row), Print(line), Clear(ClearType::UntilNewLine))
++                    .context("failed to draw line")?;
++            }
++            queue!(out, Clear(ClearType::FromCursorDown)).context("failed to clear tail")?;
++            out.flush().context("failed to flush frame")?;
++
++            // Wait `interval`, but wake early to quit on q / Esc / Ctrl+C.
++            if event::poll(interval).context("failed to poll for input")? {
++                if let Event::Key(key) = event::read().context("failed to read input")? {
++                    let quit = matches!(key.code, KeyCode::Char('q') | KeyCode::Esc)
++                        || (key.code == KeyCode::Char('c')
++                            && key.modifiers.contains(KeyModifiers::CONTROL));
++                    if key.kind == KeyEventKind::Press && quit {
++                        break;
++                    }
++                }
++            }
++        }
++        Ok(())
++    })();
++
++    execute!(out, Show, LeaveAlternateScreen).context("failed to leave live view")?;
++    disable_raw_mode().context("failed to disable raw mode")?;
++    result
++}
++
+ fn make_fastfetch_command<S>(args: &[S]) -> Result<Command>
+ where
+     S: AsRef<OsStr>,

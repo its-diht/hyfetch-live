@@ -1,0 +1,7 @@
+# Build outputs / downloaded upstream (CI recreates these)
+/upstream/
+/target/
+/dist/
+hyfetch-live-*-unknown-*
+hyfetch-live-*-apple-*
+hyfetch-live-*-pc-*
