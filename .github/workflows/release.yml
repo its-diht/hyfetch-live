@@ -38,13 +38,18 @@ jobs:
         run: |
           git init upstream
           cd upstream
+          # Keep upstream source as LF on every OS so the LF-based patch applies.
+          # (Git for Windows defaults to core.autocrlf=true, which would rewrite
+          # the checkout to CRLF and make `git apply` reject every hunk.)
+          git config core.autocrlf false
+          git config core.eol lf
           git remote add origin https://github.com/hykilpikonna/hyfetch
           git fetch --depth 1 origin "$HYFETCH_REF"
           git checkout FETCH_HEAD
 
       - name: Apply live patch
         shell: bash
-        run: cd upstream && git apply ../hyfetch-live-rust.patch
+        run: cd upstream && git apply --ignore-whitespace ../hyfetch-live-rust.patch
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
